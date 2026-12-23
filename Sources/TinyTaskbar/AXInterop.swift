@@ -118,6 +118,51 @@ struct AXApplicationRefreshPlan: Equatable, Sendable {
     }
 }
 
+/// Tracks which notifications an AX observer still has to register. A busy or launching
+/// process answers `cannotComplete`; treating that as final would leave the application
+/// without window events for its whole lifetime.
+struct AXNotificationRegistration: Equatable, Sendable {
+    private(set) var pending: [String]
+
+    init(_ notifications: [String]) {
+        pending = notifications
+    }
+
+    /// Stops at the first unresponsive answer so one busy process costs a single AX
+    /// timeout per attempt instead of one per notification.
+    mutating func register(using add: (String) -> AXError) {
+        while let notification = pending.first {
+            guard add(notification) != .cannotComplete else { return }
+            pending.removeFirst()
+        }
+    }
+}
+
+/// Bounded backoff for applications whose Accessibility state could not be read. Only
+/// elapsed retries consume an attempt, so unrelated refreshes cannot exhaust the budget.
+struct SnapshotRetrySchedule: Equatable, Sendable {
+    static let delays: [Duration] = [
+        .milliseconds(250), .milliseconds(500), .seconds(1), .seconds(2), .seconds(4), .seconds(8),
+    ]
+
+    private var attemptsByPID: [Int32: Int] = [:]
+
+    /// Returns the delay until the next retry, or nil when nothing is left to retry.
+    mutating func nextDelay(for pids: Set<Int32>) -> Duration? {
+        attemptsByPID = attemptsByPID.filter { pids.contains($0.key) }
+        return pids.map { attemptsByPID[$0, default: 0] }
+            .filter { $0 < Self.delays.count }
+            .min()
+            .map { Self.delays[$0] }
+    }
+
+    mutating func recordRetry(for pids: Set<Int32>) {
+        for pid in pids {
+            attemptsByPID[pid, default: 0] += 1
+        }
+    }
+}
+
 @MainActor
 protocol WindowSnapshotProvider: AnyObject {
     var onChange: (@MainActor @Sendable (WindowSnapshotChange, pid_t) -> Void)? { get set }
@@ -174,6 +219,9 @@ struct WindowSnapshotEvidence: Equatable, Sendable {
     var knownApplicationPIDs: Set<Int32> = []
     var axWindowListReadPIDs: Set<Int32> = []
     var observedAXWindowIDs: Set<String> = []
+    /// Applications whose window list or notifications were temporarily unavailable.
+    /// No later event is guaranteed for them, so the store must read them again.
+    var retryApplicationPIDs: Set<Int32> = []
 
     static let unknown = WindowSnapshotEvidence()
 }
@@ -589,6 +637,7 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
     func invalidateApplication(_ pid: pid_t) {
         guard pid != selfPID else { return }
         applicationMenuCommandsByPID[pid] = nil
+        activationPoliciesByPID[pid] = nil
         dirtyApplicationPIDs.insert(pid)
     }
 
@@ -868,7 +917,11 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
             )
         }
 
-        observerRegistry.update(with: observerRecords)
+        // Windows can appear between this read and a late registration. Read those
+        // applications once more even when the registration has now succeeded.
+        let lateObserverPIDs = observerRegistry.update(with: observerRecords)
+        dirtyApplicationPIDs.formUnion(lateObserverPIDs)
+        let unreadPIDs = refreshPlan.applicationPIDs.subtracting(axWindowListReadPIDs)
         axElementsByStableKey = nextElements
         axElementsByPhysicalIdentity = nextPhysicalElements
         axTabElementsByID = nextTabElements
@@ -887,7 +940,8 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
                 isComplete: true,
                 knownApplicationPIDs: knownApplicationPIDs,
                 axWindowListReadPIDs: axWindowListReadPIDs,
-                observedAXWindowIDs: observedAXWindowIDs
+                observedAXWindowIDs: observedAXWindowIDs,
+                retryApplicationPIDs: unreadPIDs.union(lateObserverPIDs)
             )
         )
     }
@@ -1738,7 +1792,9 @@ private final class AXObserverRegistry {
         self.onNotification = onNotification
     }
 
-    func update(with records: [AXApplicationRecord]) {
+    /// Returns applications that had, or still have, unregistered notifications.
+    func update(with records: [AXApplicationRecord]) -> Set<pid_t> {
+        var latePIDs: Set<pid_t> = []
         let activePIDs = Set(records.map(\.pid))
         let stalePIDs = observers.keys.filter { !activePIDs.contains($0) }
         for pid in stalePIDs {
@@ -1759,13 +1815,19 @@ private final class AXObserverRegistry {
                         onNotification: onNotification
                     )
                 else {
+                    latePIDs.insert(record.pid)
                     continue
                 }
                 observers[record.pid] = created
                 observer = created
             }
+            let wasPending = observer.hasPendingNotifications
             observer.updateWindowElements(record.windowElements)
+            if wasPending || observer.hasPendingNotifications {
+                latePIDs.insert(record.pid)
+            }
         }
+        return latePIDs
     }
 }
 
@@ -1777,6 +1839,19 @@ private final class AXApplicationObserver: @unchecked Sendable {
     private var observer: AXObserver?
     private var applicationElement: AXUIElement
     private var windowElements: [String: AXUIElement] = [:]
+    private var applicationRegistration = AXNotificationRegistration([
+        kAXWindowCreatedNotification,
+        kAXUIElementDestroyedNotification,
+        kAXFocusedWindowChangedNotification,
+        kAXMainWindowChangedNotification,
+        kAXApplicationHiddenNotification,
+        kAXApplicationShownNotification,
+    ])
+    private var windowRegistrations: [String: AXNotificationRegistration] = [:]
+
+    var hasPendingNotifications: Bool {
+        !applicationRegistration.pending.isEmpty || !windowRegistrations.isEmpty
+    }
 
     init?(
         pid: pid_t,
@@ -1798,26 +1873,16 @@ private final class AXApplicationObserver: @unchecked Sendable {
         guard error == .success, let createdObserver else { return nil }
         observer = createdObserver
 
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let appNotifications: [String] = [
-            kAXWindowCreatedNotification,
-            kAXUIElementDestroyedNotification,
-            kAXFocusedWindowChangedNotification,
-            kAXMainWindowChangedNotification,
-            kAXApplicationHiddenNotification,
-            kAXApplicationShownNotification,
-        ]
-        for notification in appNotifications {
-            addNotification(notification, to: applicationElement, refcon: refcon)
-        }
-
         let source = AXObserverGetRunLoopSource(createdObserver)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
     }
 
+    private func registerApplicationNotifications() {
+        applicationRegistration.register { addNotification($0, to: applicationElement) }
+    }
+
     func updateWindowElements(_ elements: [String: AXUIElement]) {
         guard let observer else { return }
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
         let notifications: [String] = [
             kAXWindowMovedNotification,
             kAXWindowResizedNotification,
@@ -1833,12 +1898,20 @@ private final class AXApplicationObserver: @unchecked Sendable {
             }
         }
 
-        for (key, element) in elements where windowElements[key] == nil {
-            for notification in notifications {
-                addNotification(notification, to: element, refcon: refcon)
-            }
+        windowRegistrations = windowRegistrations.filter { elements[$0.key] != nil }
+        for key in elements.keys where windowElements[key] == nil {
+            windowRegistrations[key] = AXNotificationRegistration(notifications)
         }
         windowElements = elements
+
+        registerApplicationNotifications()
+        guard applicationRegistration.pending.isEmpty else { return }
+        for (key, element) in elements {
+            guard var registration = windowRegistrations[key] else { continue }
+            registration.register { addNotification($0, to: element) }
+            windowRegistrations[key] = registration.pending.isEmpty ? nil : registration
+            guard registration.pending.isEmpty else { return }
+        }
     }
 
     func stop() {
@@ -1850,16 +1923,17 @@ private final class AXApplicationObserver: @unchecked Sendable {
 
     private func addNotification(
         _ notification: String,
-        to element: AXUIElement,
-        refcon: UnsafeMutableRawPointer
-    ) {
-        guard let observer else { return }
+        to element: AXUIElement
+    ) -> AXError {
+        guard let observer else { return .invalidUIElementObserver }
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
         let error = AXObserverAddNotification(observer, element, notification as CFString, refcon)
         if error != .success && error != .notificationAlreadyRegistered {
             logger.debug(
                 "AX notification unavailable for pid \(self.pid, privacy: .public): \(notification, privacy: .public) (\(error.rawValue, privacy: .public))"
             )
         }
+        return error
     }
 
     nonisolated func notificationReceived(_ notification: String) {

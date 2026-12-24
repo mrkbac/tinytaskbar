@@ -238,7 +238,7 @@ struct TaskbarStateContinuity {
 
     private func hasAuthoritativeIneligibility(_ candidate: WindowCandidate) -> Bool {
         guard candidate.applicationIsRunning,
-            candidate.applicationIsRegular,
+            candidate.applicationIsDiscoverable,
             candidate.role == "AXWindow",
             candidate.subrole == "AXStandardWindow" || candidate.subrole == "AXDialog",
             !candidate.isHidden || candidate.applicationIsHidden
@@ -384,6 +384,7 @@ final class TaskbarStore {
             pendingWindowMutationConfirmation?.cancel()
             pendingWindowMutationConfirmation = nil
             cancelSnapshotRetry()
+            provider.stopObservingAccessoryApplications()
             pendingRefreshCause = .ordinary
             removeActiveSpaceObserver()
             if state != .empty {
@@ -679,6 +680,7 @@ final class TaskbarStore {
         pendingWorkAreaVerification?.cancel()
         pendingWorkAreaVerification = nil
         cancelSnapshotRetry()
+        provider.stopObservingAccessoryApplications()
         pendingRefreshCause = .ordinary
         removeActiveSpaceObserver()
         lifecycleState = LifecycleReducer.reduce(state: lifecycleState, event: .stopped)
@@ -1321,6 +1323,7 @@ final class SystemEventObserver {
 
     private func updateActivationPolicyObservations() {
         guard runningApplicationsObservation != nil else { return }
+        let reportsLaunches = !activationPolicyObservations.isEmpty
         let applications = NSWorkspace.shared.runningApplications
         let runningPIDs = Set(applications.map(\.processIdentifier))
         for pid in activationPolicyObservations.keys where !runningPIDs.contains(pid) {
@@ -1341,6 +1344,15 @@ final class SystemEventObserver {
             }
             activationPolicyObservations[pid] = ActivationPolicyObservation(
                 application: application, token: token)
+            // Workspace launch notifications omit accessory applications.
+            if reportsLaunches, application.activationPolicy == .accessory {
+                handler(
+                    Change(
+                        applicationPID: pid,
+                        invalidatesWindowServer: true,
+                        refreshChange: .ordinary
+                    ))
+            }
         }
     }
 

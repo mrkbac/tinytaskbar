@@ -19,6 +19,8 @@ thumbnails, visual clutter, or a browser runtime.
   and Dock badges.
 - **Stable geometry** — balanced buttons keep their identity and order; crowded bars
   shrink, then scroll horizontally.
+- **Menu-bar apps included** — an app without a Dock icon gets a button while it has a
+  normal window open, such as its settings or an update prompt.
 - **Direct control** — click to focus or restore; click the focused window to
   minimize; drag-hover to raise a drop target; hover or right-click for close and the
   app's Command-N-family/Command-T actions, Minimize All, and fullscreen when the

@@ -163,6 +163,41 @@ struct SnapshotRetrySchedule: Equatable, Sendable {
     }
 }
 
+/// Selects the menu-bar (accessory) applications that currently take part in window
+/// discovery. Most accessory processes never show a window, so reading all of them on
+/// every refresh would be wasted work.
+struct AccessoryApplicationAdmission: Equatable, Sendable {
+    private(set) var admittedPIDs: Set<Int32> = []
+    private var reportedPIDs: Set<Int32> = []
+
+    /// Admits an application for the next snapshot because it announced a new window,
+    /// even when WindowServer does not list that window on-screen yet.
+    mutating func recordWindowCreation(for pid: Int32) {
+        reportedPIDs.insert(pid)
+    }
+
+    /// Admission starts with a visible normal window. It lasts while the application owns
+    /// any normal window, so minimized windows and windows on other Spaces keep their state.
+    mutating func update(
+        accessoryPIDs: Set<Int32>,
+        cgWindows: [CGWindowMetadata],
+        minimumSize: CGSize = WindowEligibility.defaultMinimumSize
+    ) {
+        let normalWindows = cgWindows.filter {
+            $0.layer == 0
+                && $0.bounds.width >= minimumSize.width
+                && $0.bounds.height >= minimumSize.height
+        }
+        let owners = Set(normalWindows.map(\.ownerPID))
+        let visibleOwners = Set(normalWindows.filter(\.isOnScreen).map(\.ownerPID))
+        admittedPIDs = admittedPIDs.intersection(owners)
+            .union(visibleOwners)
+            .union(reportedPIDs)
+            .intersection(accessoryPIDs)
+        reportedPIDs.removeAll()
+    }
+}
+
 @MainActor
 protocol WindowSnapshotProvider: AnyObject {
     var onChange: (@MainActor @Sendable (WindowSnapshotChange, pid_t) -> Void)? { get set }
@@ -170,6 +205,7 @@ protocol WindowSnapshotProvider: AnyObject {
     func invalidateApplication(_ pid: pid_t)
     func invalidateAllApplications()
     func invalidateWindowServer()
+    func stopObservingAccessoryApplications()
     func activate(_ item: TaskbarItem)
     func selectTab(_ tab: TaskbarTab, in item: TaskbarItem)
     func closeTab(_ tab: TaskbarTab, in item: TaskbarItem)
@@ -189,6 +225,7 @@ extension WindowSnapshotProvider {
     func invalidateApplication(_: pid_t) {}
     func invalidateAllApplications() {}
     func invalidateWindowServer() {}
+    func stopObservingAccessoryApplications() {}
     func fullscreenCapability(for _: TaskbarItem) -> WindowFullscreenCapability? { nil }
     func setFullscreen(_: Bool, for _: TaskbarItem) {}
     func documentURL(for _: TaskbarItem) -> URL? { nil }
@@ -595,6 +632,18 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
         }
         self?.onChange?(.fromAXNotification(notification), pid)
     }
+    private lazy var accessoryWindowWatcher = AccessoryWindowWatcher(
+        logger: logger,
+        onWindowCreated: { [weak self] pid in
+            self?.accessoryAdmission.recordWindowCreation(for: pid)
+            self?.publishChange(.ordinary, for: pid)
+        },
+        onRegistered: { [weak self] pid in
+            // A window can open before its application is being watched.
+            self?.publishChange(.ordinary, for: pid)
+        }
+    )
+    private var accessoryAdmission = AccessoryApplicationAdmission()
     private var identityRegistry = WindowElementIdentityRegistry<AXUIElement> {
         CFEqual($0, $1)
     }
@@ -649,6 +698,10 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
 
     func invalidateWindowServer() {
         refreshWindowServer = true
+    }
+
+    func stopObservingAccessoryApplications() {
+        accessoryWindowWatcher.stop()
     }
 
     func applicationMenuCommands(for item: TaskbarItem) -> [ApplicationMenuCommand] {
@@ -715,16 +768,25 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
         activationPoliciesByPID = activationPoliciesByPID.filter {
             runningPIDs.contains($0.key)
         }
-        let applications = runningApplications.filter { application in
-            let pid = application.processIdentifier
-            let policy: NSApplication.ActivationPolicy
-            if pid == frontmostPID || activationPoliciesByPID[pid] == nil {
-                policy = application.activationPolicy
-                activationPoliciesByPID[pid] = policy
-            } else {
-                policy = activationPoliciesByPID[pid] ?? .prohibited
-            }
-            return policy == .regular
+        var accessoryPIDs: Set<pid_t> = []
+        let regularPIDs = Set(
+            runningApplications.compactMap { application -> pid_t? in
+                let pid = application.processIdentifier
+                let policy: NSApplication.ActivationPolicy
+                if pid == frontmostPID || activationPoliciesByPID[pid] == nil {
+                    policy = application.activationPolicy
+                    activationPoliciesByPID[pid] = policy
+                } else {
+                    policy = activationPoliciesByPID[pid] ?? .prohibited
+                }
+                if policy == .accessory { accessoryPIDs.insert(pid) }
+                return policy == .regular ? pid : nil
+            })
+        accessoryWindowWatcher.update(applicationPIDs: accessoryPIDs)
+        accessoryAdmission.update(accessoryPIDs: accessoryPIDs, cgWindows: cgWindows)
+        let discoverablePIDs = regularPIDs.union(accessoryAdmission.admittedPIDs)
+        let applications = runningApplications.filter {
+            discoverablePIDs.contains($0.processIdentifier)
         }
         let knownApplicationPIDs = Set(applications.map(\.processIdentifier))
         if frontmostPID != lastFrontmostPID {
@@ -768,7 +830,7 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
             if refreshPlan.applicationPIDs.contains(pid) {
                 let freshEnumeration = inspector.enumerate(
                     application,
-                    applicationIsRegular: true,
+                    applicationIsDiscoverable: true,
                     stableKeyForElement: { [unowned self] element in
                         identityRegistry.identifier(for: element, namespace: namespace)
                     },
@@ -1455,7 +1517,7 @@ private final class AXWindowInspector {
 
     func enumerate(
         _ application: NSRunningApplication,
-        applicationIsRegular: Bool,
+        applicationIsDiscoverable: Bool,
         stableKeyForElement: (AXUIElement) -> String,
         stableKeyForTabGroup: (AXUIElement) -> String,
         stableKeyForTab: (AXUIElement) -> String
@@ -1545,7 +1607,7 @@ private final class AXWindowInspector {
                     ?? application.executableURL?.standardizedFileURL.path,
                 localizedApplicationName: applicationName,
                 applicationIsRunning: !application.isTerminated,
-                applicationIsRegular: applicationIsRegular,
+                applicationIsDiscoverable: applicationIsDiscoverable,
                 applicationIsHidden: application.isHidden,
                 role: role,
                 subrole: subrole,
@@ -1831,22 +1893,114 @@ private final class AXObserverRegistry {
     }
 }
 
+/// Listens for new windows of accessory applications without reading their window lists.
+/// First contact with a process is comparatively slow, so applications are registered one
+/// at a time and the main actor is released in between.
+@MainActor
+private final class AccessoryWindowWatcher {
+    private let logger: Logger
+    private let onWindowCreated: @MainActor @Sendable (pid_t) -> Void
+    private let onRegistered: @MainActor @Sendable (pid_t) -> Void
+    private var observers: [pid_t: AXApplicationObserver] = [:]
+    private var applicationPIDs: Set<pid_t> = []
+    private var unregisteredPIDs: Set<pid_t> = []
+    private var retrySchedule = SnapshotRetrySchedule()
+    private var registration: Task<Void, Never>?
+
+    init(
+        logger: Logger,
+        onWindowCreated: @escaping @MainActor @Sendable (pid_t) -> Void,
+        onRegistered: @escaping @MainActor @Sendable (pid_t) -> Void
+    ) {
+        self.logger = logger
+        self.onWindowCreated = onWindowCreated
+        self.onRegistered = onRegistered
+    }
+
+    func update(applicationPIDs current: Set<pid_t>) {
+        guard current != applicationPIDs else { return }
+        for pid in applicationPIDs.subtracting(current) {
+            observers.removeValue(forKey: pid)?.stop()
+        }
+        let added = current.subtracting(applicationPIDs)
+        applicationPIDs = current
+        unregisteredPIDs = unregisteredPIDs.intersection(current).union(added)
+        guard !added.isEmpty else { return }
+        registration?.cancel()
+        registration = Task { @MainActor [weak self] in
+            await self?.registerPendingApplications()
+        }
+    }
+
+    func stop() {
+        registration?.cancel()
+        registration = nil
+        for observer in observers.values {
+            observer.stop()
+        }
+        observers.removeAll()
+        applicationPIDs.removeAll()
+        unregisteredPIDs.removeAll()
+    }
+
+    private func registerPendingApplications() async {
+        while !Task.isCancelled {
+            var registeredPID: pid_t?
+            for pid in unregisteredPIDs {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                guard unregisteredPIDs.contains(pid), register(pid) else { continue }
+                unregisteredPIDs.remove(pid)
+                registeredPID = pid
+            }
+            if let registeredPID { onRegistered(registeredPID) }
+            guard let delay = retrySchedule.nextDelay(for: unregisteredPIDs) else { return }
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            retrySchedule.recordRetry(for: unregisteredPIDs)
+        }
+    }
+
+    private func register(_ pid: pid_t) -> Bool {
+        let observer: AXApplicationObserver
+        if let existing = observers[pid] {
+            observer = existing
+        } else {
+            guard
+                let created = AXApplicationObserver(
+                    pid: pid,
+                    applicationElement: AXUIElementCreateApplication(pid),
+                    applicationNotifications: [kAXWindowCreatedNotification],
+                    logger: logger,
+                    onNotification: { [onWindowCreated] pid, _ in onWindowCreated(pid) }
+                )
+            else { return false }
+            observers[pid] = created
+            observer = created
+        }
+        observer.updateWindowElements([:])
+        return !observer.hasPendingNotifications
+    }
+}
+
 @MainActor
 private final class AXApplicationObserver: @unchecked Sendable {
-    private let pid: pid_t
-    private let logger: Logger
-    private let onNotification: @MainActor @Sendable (pid_t, String) -> Void
-    private var observer: AXObserver?
-    private var applicationElement: AXUIElement
-    private var windowElements: [String: AXUIElement] = [:]
-    private var applicationRegistration = AXNotificationRegistration([
+    static let allApplicationNotifications: [String] = [
         kAXWindowCreatedNotification,
         kAXUIElementDestroyedNotification,
         kAXFocusedWindowChangedNotification,
         kAXMainWindowChangedNotification,
         kAXApplicationHiddenNotification,
         kAXApplicationShownNotification,
-    ])
+    ]
+
+    private let pid: pid_t
+    private let logger: Logger
+    private let onNotification: @MainActor @Sendable (pid_t, String) -> Void
+    private var observer: AXObserver?
+    private var applicationElement: AXUIElement
+    private var windowElements: [String: AXUIElement] = [:]
+    private var applicationRegistration: AXNotificationRegistration
     private var windowRegistrations: [String: AXNotificationRegistration] = [:]
 
     var hasPendingNotifications: Bool {
@@ -1856,10 +2010,12 @@ private final class AXApplicationObserver: @unchecked Sendable {
     init?(
         pid: pid_t,
         applicationElement: AXUIElement,
+        applicationNotifications: [String] = AXApplicationObserver.allApplicationNotifications,
         logger: Logger,
         onNotification: @escaping @MainActor @Sendable (pid_t, String) -> Void
     ) {
         self.pid = pid
+        applicationRegistration = AXNotificationRegistration(applicationNotifications)
         self.applicationElement = applicationElement
         self.logger = logger
         self.onNotification = onNotification

@@ -56,7 +56,7 @@ struct WindowCandidate: Equatable, Sendable {
     let applicationBundlePath: String?
     let localizedApplicationName: String
     let applicationIsRunning: Bool
-    let applicationIsRegular: Bool
+    let applicationIsDiscoverable: Bool
     let applicationIsHidden: Bool
     let role: String
     let subrole: String
@@ -79,7 +79,7 @@ struct WindowCandidate: Equatable, Sendable {
         applicationBundlePath: String? = nil,
         localizedApplicationName: String? = nil,
         applicationIsRunning: Bool = true,
-        applicationIsRegular: Bool = true,
+        applicationIsDiscoverable: Bool = true,
         applicationIsHidden: Bool = false,
         role: String = "AXWindow",
         subrole: String = "AXStandardWindow",
@@ -101,7 +101,7 @@ struct WindowCandidate: Equatable, Sendable {
         self.applicationBundlePath = applicationBundlePath
         self.localizedApplicationName = localizedApplicationName ?? applicationName
         self.applicationIsRunning = applicationIsRunning
-        self.applicationIsRegular = applicationIsRegular
+        self.applicationIsDiscoverable = applicationIsDiscoverable
         self.applicationIsHidden = applicationIsHidden
         self.role = role
         self.subrole = subrole
@@ -144,7 +144,7 @@ struct WindowCandidate: Equatable, Sendable {
             applicationBundlePath: applicationBundlePath,
             localizedApplicationName: localizedApplicationName,
             applicationIsRunning: applicationIsRunning,
-            applicationIsRegular: applicationIsRegular,
+            applicationIsDiscoverable: applicationIsDiscoverable,
             applicationIsHidden: applicationIsHidden,
             role: role,
             subrole: subrole,
@@ -170,7 +170,7 @@ struct WindowCandidate: Equatable, Sendable {
             applicationBundlePath: applicationBundlePath,
             localizedApplicationName: localizedApplicationName,
             applicationIsRunning: applicationIsRunning,
-            applicationIsRegular: applicationIsRegular,
+            applicationIsDiscoverable: applicationIsDiscoverable,
             applicationIsHidden: applicationIsHidden,
             role: role,
             subrole: subrole,
@@ -330,7 +330,7 @@ struct WindowEligibility: Sendable {
     func isEligible(_ candidate: WindowCandidate, selfPID: Int32) -> Bool {
         guard candidate.pid != selfPID,
             candidate.applicationIsRunning,
-            candidate.applicationIsRegular,
+            candidate.applicationIsDiscoverable,
             candidate.role == "AXWindow",
             candidate.subrole == "AXStandardWindow" || candidate.subrole == "AXDialog",
             !candidate.isHidden || candidate.applicationIsHidden,

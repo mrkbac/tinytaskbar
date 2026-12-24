@@ -118,6 +118,86 @@ struct AXApplicationRefreshPlan: Equatable, Sendable {
     }
 }
 
+/// Tracks which notifications an AX observer still has to register. A busy or launching
+/// process answers `cannotComplete`; treating that as final would leave the application
+/// without window events for its whole lifetime.
+struct AXNotificationRegistration: Equatable, Sendable {
+    private(set) var pending: [String]
+
+    init(_ notifications: [String]) {
+        pending = notifications
+    }
+
+    /// Stops at the first unresponsive answer so one busy process costs a single AX
+    /// timeout per attempt instead of one per notification.
+    mutating func register(using add: (String) -> AXError) {
+        while let notification = pending.first {
+            guard add(notification) != .cannotComplete else { return }
+            pending.removeFirst()
+        }
+    }
+}
+
+/// Bounded backoff for applications whose Accessibility state could not be read. Only
+/// elapsed retries consume an attempt, so unrelated refreshes cannot exhaust the budget.
+struct SnapshotRetrySchedule: Equatable, Sendable {
+    static let delays: [Duration] = [
+        .milliseconds(250), .milliseconds(500), .seconds(1), .seconds(2), .seconds(4), .seconds(8),
+    ]
+
+    private var attemptsByPID: [Int32: Int] = [:]
+
+    /// Returns the delay until the next retry, or nil when nothing is left to retry.
+    mutating func nextDelay(for pids: Set<Int32>) -> Duration? {
+        attemptsByPID = attemptsByPID.filter { pids.contains($0.key) }
+        return pids.map { attemptsByPID[$0, default: 0] }
+            .filter { $0 < Self.delays.count }
+            .min()
+            .map { Self.delays[$0] }
+    }
+
+    mutating func recordRetry(for pids: Set<Int32>) {
+        for pid in pids {
+            attemptsByPID[pid, default: 0] += 1
+        }
+    }
+}
+
+/// Selects the menu-bar (accessory) applications that currently take part in window
+/// discovery. Most accessory processes never show a window, so reading all of them on
+/// every refresh would be wasted work.
+struct AccessoryApplicationAdmission: Equatable, Sendable {
+    private(set) var admittedPIDs: Set<Int32> = []
+    private var reportedPIDs: Set<Int32> = []
+
+    /// Admits an application for the next snapshot because it announced a new window,
+    /// even when WindowServer does not list that window on-screen yet.
+    mutating func recordWindowCreation(for pid: Int32) {
+        reportedPIDs.insert(pid)
+    }
+
+    /// Admission starts with a visible normal window. It lasts while the application owns
+    /// any normal window, so minimized windows and windows on other Spaces keep their state.
+    mutating func update(
+        accessoryPIDs: Set<Int32>,
+        cgWindows: [CGWindowMetadata],
+        minimumSize: CGSize = WindowEligibility.defaultMinimumSize
+    ) {
+        let normalWindows = cgWindows.filter {
+            $0.layer == 0
+                && $0.bounds.width >= minimumSize.width
+                && $0.bounds.height >= minimumSize.height
+        }
+        let owners = Set(normalWindows.map(\.ownerPID))
+        let visibleOwners = Set(normalWindows.filter(\.isOnScreen).map(\.ownerPID))
+        admittedPIDs = admittedPIDs.intersection(owners)
+            .union(visibleOwners)
+            .union(reportedPIDs)
+            .intersection(accessoryPIDs)
+        reportedPIDs.removeAll()
+    }
+}
+
 @MainActor
 protocol WindowSnapshotProvider: AnyObject {
     var onChange: (@MainActor @Sendable (WindowSnapshotChange, pid_t) -> Void)? { get set }
@@ -125,6 +205,7 @@ protocol WindowSnapshotProvider: AnyObject {
     func invalidateApplication(_ pid: pid_t)
     func invalidateAllApplications()
     func invalidateWindowServer()
+    func stopObservingAccessoryApplications()
     func activate(_ item: TaskbarItem)
     func selectTab(_ tab: TaskbarTab, in item: TaskbarItem)
     func closeTab(_ tab: TaskbarTab, in item: TaskbarItem)
@@ -144,6 +225,7 @@ extension WindowSnapshotProvider {
     func invalidateApplication(_: pid_t) {}
     func invalidateAllApplications() {}
     func invalidateWindowServer() {}
+    func stopObservingAccessoryApplications() {}
     func fullscreenCapability(for _: TaskbarItem) -> WindowFullscreenCapability? { nil }
     func setFullscreen(_: Bool, for _: TaskbarItem) {}
     func documentURL(for _: TaskbarItem) -> URL? { nil }
@@ -174,6 +256,9 @@ struct WindowSnapshotEvidence: Equatable, Sendable {
     var knownApplicationPIDs: Set<Int32> = []
     var axWindowListReadPIDs: Set<Int32> = []
     var observedAXWindowIDs: Set<String> = []
+    /// Applications whose window list or notifications were temporarily unavailable.
+    /// No later event is guaranteed for them, so the store must read them again.
+    var retryApplicationPIDs: Set<Int32> = []
 
     static let unknown = WindowSnapshotEvidence()
 }
@@ -547,6 +632,18 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
         }
         self?.onChange?(.fromAXNotification(notification), pid)
     }
+    private lazy var accessoryWindowWatcher = AccessoryWindowWatcher(
+        logger: logger,
+        onWindowCreated: { [weak self] pid in
+            self?.accessoryAdmission.recordWindowCreation(for: pid)
+            self?.publishChange(.ordinary, for: pid)
+        },
+        onRegistered: { [weak self] pid in
+            // A window can open before its application is being watched.
+            self?.publishChange(.ordinary, for: pid)
+        }
+    )
+    private var accessoryAdmission = AccessoryApplicationAdmission()
     private var identityRegistry = WindowElementIdentityRegistry<AXUIElement> {
         CFEqual($0, $1)
     }
@@ -589,6 +686,7 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
     func invalidateApplication(_ pid: pid_t) {
         guard pid != selfPID else { return }
         applicationMenuCommandsByPID[pid] = nil
+        activationPoliciesByPID[pid] = nil
         dirtyApplicationPIDs.insert(pid)
     }
 
@@ -600,6 +698,10 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
 
     func invalidateWindowServer() {
         refreshWindowServer = true
+    }
+
+    func stopObservingAccessoryApplications() {
+        accessoryWindowWatcher.stop()
     }
 
     func applicationMenuCommands(for item: TaskbarItem) -> [ApplicationMenuCommand] {
@@ -666,16 +768,25 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
         activationPoliciesByPID = activationPoliciesByPID.filter {
             runningPIDs.contains($0.key)
         }
-        let applications = runningApplications.filter { application in
-            let pid = application.processIdentifier
-            let policy: NSApplication.ActivationPolicy
-            if pid == frontmostPID || activationPoliciesByPID[pid] == nil {
-                policy = application.activationPolicy
-                activationPoliciesByPID[pid] = policy
-            } else {
-                policy = activationPoliciesByPID[pid] ?? .prohibited
-            }
-            return policy == .regular
+        var accessoryPIDs: Set<pid_t> = []
+        let regularPIDs = Set(
+            runningApplications.compactMap { application -> pid_t? in
+                let pid = application.processIdentifier
+                let policy: NSApplication.ActivationPolicy
+                if pid == frontmostPID || activationPoliciesByPID[pid] == nil {
+                    policy = application.activationPolicy
+                    activationPoliciesByPID[pid] = policy
+                } else {
+                    policy = activationPoliciesByPID[pid] ?? .prohibited
+                }
+                if policy == .accessory { accessoryPIDs.insert(pid) }
+                return policy == .regular ? pid : nil
+            })
+        accessoryWindowWatcher.update(applicationPIDs: accessoryPIDs)
+        accessoryAdmission.update(accessoryPIDs: accessoryPIDs, cgWindows: cgWindows)
+        let discoverablePIDs = regularPIDs.union(accessoryAdmission.admittedPIDs)
+        let applications = runningApplications.filter {
+            discoverablePIDs.contains($0.processIdentifier)
         }
         let knownApplicationPIDs = Set(applications.map(\.processIdentifier))
         if frontmostPID != lastFrontmostPID {
@@ -719,7 +830,7 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
             if refreshPlan.applicationPIDs.contains(pid) {
                 let freshEnumeration = inspector.enumerate(
                     application,
-                    applicationIsRegular: true,
+                    applicationIsDiscoverable: true,
                     stableKeyForElement: { [unowned self] element in
                         identityRegistry.identifier(for: element, namespace: namespace)
                     },
@@ -868,7 +979,11 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
             )
         }
 
-        observerRegistry.update(with: observerRecords)
+        // Windows can appear between this read and a late registration. Read those
+        // applications once more even when the registration has now succeeded.
+        let lateObserverPIDs = observerRegistry.update(with: observerRecords)
+        dirtyApplicationPIDs.formUnion(lateObserverPIDs)
+        let unreadPIDs = refreshPlan.applicationPIDs.subtracting(axWindowListReadPIDs)
         axElementsByStableKey = nextElements
         axElementsByPhysicalIdentity = nextPhysicalElements
         axTabElementsByID = nextTabElements
@@ -887,7 +1002,8 @@ final class SystemWindowSnapshotProvider: WindowSnapshotProvider {
                 isComplete: true,
                 knownApplicationPIDs: knownApplicationPIDs,
                 axWindowListReadPIDs: axWindowListReadPIDs,
-                observedAXWindowIDs: observedAXWindowIDs
+                observedAXWindowIDs: observedAXWindowIDs,
+                retryApplicationPIDs: unreadPIDs.union(lateObserverPIDs)
             )
         )
     }
@@ -1401,7 +1517,7 @@ private final class AXWindowInspector {
 
     func enumerate(
         _ application: NSRunningApplication,
-        applicationIsRegular: Bool,
+        applicationIsDiscoverable: Bool,
         stableKeyForElement: (AXUIElement) -> String,
         stableKeyForTabGroup: (AXUIElement) -> String,
         stableKeyForTab: (AXUIElement) -> String
@@ -1491,7 +1607,7 @@ private final class AXWindowInspector {
                     ?? application.executableURL?.standardizedFileURL.path,
                 localizedApplicationName: applicationName,
                 applicationIsRunning: !application.isTerminated,
-                applicationIsRegular: applicationIsRegular,
+                applicationIsDiscoverable: applicationIsDiscoverable,
                 applicationIsHidden: application.isHidden,
                 role: role,
                 subrole: subrole,
@@ -1738,7 +1854,9 @@ private final class AXObserverRegistry {
         self.onNotification = onNotification
     }
 
-    func update(with records: [AXApplicationRecord]) {
+    /// Returns applications that had, or still have, unregistered notifications.
+    func update(with records: [AXApplicationRecord]) -> Set<pid_t> {
+        var latePIDs: Set<pid_t> = []
         let activePIDs = Set(records.map(\.pid))
         let stalePIDs = observers.keys.filter { !activePIDs.contains($0) }
         for pid in stalePIDs {
@@ -1759,32 +1877,145 @@ private final class AXObserverRegistry {
                         onNotification: onNotification
                     )
                 else {
+                    latePIDs.insert(record.pid)
                     continue
                 }
                 observers[record.pid] = created
                 observer = created
             }
+            let wasPending = observer.hasPendingNotifications
             observer.updateWindowElements(record.windowElements)
+            if wasPending || observer.hasPendingNotifications {
+                latePIDs.insert(record.pid)
+            }
         }
+        return latePIDs
+    }
+}
+
+/// Listens for new windows of accessory applications without reading their window lists.
+/// First contact with a process is comparatively slow, so applications are registered one
+/// at a time and the main actor is released in between.
+@MainActor
+private final class AccessoryWindowWatcher {
+    private let logger: Logger
+    private let onWindowCreated: @MainActor @Sendable (pid_t) -> Void
+    private let onRegistered: @MainActor @Sendable (pid_t) -> Void
+    private var observers: [pid_t: AXApplicationObserver] = [:]
+    private var applicationPIDs: Set<pid_t> = []
+    private var unregisteredPIDs: Set<pid_t> = []
+    private var retrySchedule = SnapshotRetrySchedule()
+    private var registration: Task<Void, Never>?
+
+    init(
+        logger: Logger,
+        onWindowCreated: @escaping @MainActor @Sendable (pid_t) -> Void,
+        onRegistered: @escaping @MainActor @Sendable (pid_t) -> Void
+    ) {
+        self.logger = logger
+        self.onWindowCreated = onWindowCreated
+        self.onRegistered = onRegistered
+    }
+
+    func update(applicationPIDs current: Set<pid_t>) {
+        guard current != applicationPIDs else { return }
+        for pid in applicationPIDs.subtracting(current) {
+            observers.removeValue(forKey: pid)?.stop()
+        }
+        let added = current.subtracting(applicationPIDs)
+        applicationPIDs = current
+        unregisteredPIDs = unregisteredPIDs.intersection(current).union(added)
+        guard !added.isEmpty else { return }
+        registration?.cancel()
+        registration = Task { @MainActor [weak self] in
+            await self?.registerPendingApplications()
+        }
+    }
+
+    func stop() {
+        registration?.cancel()
+        registration = nil
+        for observer in observers.values {
+            observer.stop()
+        }
+        observers.removeAll()
+        applicationPIDs.removeAll()
+        unregisteredPIDs.removeAll()
+    }
+
+    private func registerPendingApplications() async {
+        while !Task.isCancelled {
+            var registeredPID: pid_t?
+            for pid in unregisteredPIDs {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                guard unregisteredPIDs.contains(pid), register(pid) else { continue }
+                unregisteredPIDs.remove(pid)
+                registeredPID = pid
+            }
+            if let registeredPID { onRegistered(registeredPID) }
+            guard let delay = retrySchedule.nextDelay(for: unregisteredPIDs) else { return }
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            retrySchedule.recordRetry(for: unregisteredPIDs)
+        }
+    }
+
+    private func register(_ pid: pid_t) -> Bool {
+        let observer: AXApplicationObserver
+        if let existing = observers[pid] {
+            observer = existing
+        } else {
+            guard
+                let created = AXApplicationObserver(
+                    pid: pid,
+                    applicationElement: AXUIElementCreateApplication(pid),
+                    applicationNotifications: [kAXWindowCreatedNotification],
+                    logger: logger,
+                    onNotification: { [onWindowCreated] pid, _ in onWindowCreated(pid) }
+                )
+            else { return false }
+            observers[pid] = created
+            observer = created
+        }
+        observer.updateWindowElements([:])
+        return !observer.hasPendingNotifications
     }
 }
 
 @MainActor
 private final class AXApplicationObserver: @unchecked Sendable {
+    static let allApplicationNotifications: [String] = [
+        kAXWindowCreatedNotification,
+        kAXUIElementDestroyedNotification,
+        kAXFocusedWindowChangedNotification,
+        kAXMainWindowChangedNotification,
+        kAXApplicationHiddenNotification,
+        kAXApplicationShownNotification,
+    ]
+
     private let pid: pid_t
     private let logger: Logger
     private let onNotification: @MainActor @Sendable (pid_t, String) -> Void
     private var observer: AXObserver?
     private var applicationElement: AXUIElement
     private var windowElements: [String: AXUIElement] = [:]
+    private var applicationRegistration: AXNotificationRegistration
+    private var windowRegistrations: [String: AXNotificationRegistration] = [:]
+
+    var hasPendingNotifications: Bool {
+        !applicationRegistration.pending.isEmpty || !windowRegistrations.isEmpty
+    }
 
     init?(
         pid: pid_t,
         applicationElement: AXUIElement,
+        applicationNotifications: [String] = AXApplicationObserver.allApplicationNotifications,
         logger: Logger,
         onNotification: @escaping @MainActor @Sendable (pid_t, String) -> Void
     ) {
         self.pid = pid
+        applicationRegistration = AXNotificationRegistration(applicationNotifications)
         self.applicationElement = applicationElement
         self.logger = logger
         self.onNotification = onNotification
@@ -1798,26 +2029,16 @@ private final class AXApplicationObserver: @unchecked Sendable {
         guard error == .success, let createdObserver else { return nil }
         observer = createdObserver
 
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let appNotifications: [String] = [
-            kAXWindowCreatedNotification,
-            kAXUIElementDestroyedNotification,
-            kAXFocusedWindowChangedNotification,
-            kAXMainWindowChangedNotification,
-            kAXApplicationHiddenNotification,
-            kAXApplicationShownNotification,
-        ]
-        for notification in appNotifications {
-            addNotification(notification, to: applicationElement, refcon: refcon)
-        }
-
         let source = AXObserverGetRunLoopSource(createdObserver)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
     }
 
+    private func registerApplicationNotifications() {
+        applicationRegistration.register { addNotification($0, to: applicationElement) }
+    }
+
     func updateWindowElements(_ elements: [String: AXUIElement]) {
         guard let observer else { return }
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
         let notifications: [String] = [
             kAXWindowMovedNotification,
             kAXWindowResizedNotification,
@@ -1833,12 +2054,20 @@ private final class AXApplicationObserver: @unchecked Sendable {
             }
         }
 
-        for (key, element) in elements where windowElements[key] == nil {
-            for notification in notifications {
-                addNotification(notification, to: element, refcon: refcon)
-            }
+        windowRegistrations = windowRegistrations.filter { elements[$0.key] != nil }
+        for key in elements.keys where windowElements[key] == nil {
+            windowRegistrations[key] = AXNotificationRegistration(notifications)
         }
         windowElements = elements
+
+        registerApplicationNotifications()
+        guard applicationRegistration.pending.isEmpty else { return }
+        for (key, element) in elements {
+            guard var registration = windowRegistrations[key] else { continue }
+            registration.register { addNotification($0, to: element) }
+            windowRegistrations[key] = registration.pending.isEmpty ? nil : registration
+            guard registration.pending.isEmpty else { return }
+        }
     }
 
     func stop() {
@@ -1850,16 +2079,17 @@ private final class AXApplicationObserver: @unchecked Sendable {
 
     private func addNotification(
         _ notification: String,
-        to element: AXUIElement,
-        refcon: UnsafeMutableRawPointer
-    ) {
-        guard let observer else { return }
+        to element: AXUIElement
+    ) -> AXError {
+        guard let observer else { return .invalidUIElementObserver }
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
         let error = AXObserverAddNotification(observer, element, notification as CFString, refcon)
         if error != .success && error != .notificationAlreadyRegistered {
             logger.debug(
                 "AX notification unavailable for pid \(self.pid, privacy: .public): \(notification, privacy: .public) (\(error.rawValue, privacy: .public))"
             )
         }
+        return error
     }
 
     nonisolated func notificationReceived(_ notification: String) {

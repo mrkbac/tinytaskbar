@@ -1396,6 +1396,133 @@ struct PermissionTests {
         #expect(retry == [2])
     }
 
+    private static func accessoryWindow(
+        pid: Int32, layer: Int = 0, width: CGFloat = 580, isOnScreen: Bool = true
+    ) -> CGWindowMetadata {
+        CGWindowMetadata(
+            windowNumber: 1, ownerPID: pid, layer: layer,
+            bounds: CGRect(x: 0, y: 0, width: width, height: 178), title: "",
+            isOnScreen: isOnScreen)
+    }
+
+    @Test("accessory applications are admitted only for visible normal windows")
+    func accessoryAdmissionRequiresNormalWindow() {
+        var admission = AccessoryApplicationAdmission()
+        admission.update(
+            accessoryPIDs: [1, 2, 3, 4],
+            cgWindows: [
+                Self.accessoryWindow(pid: 1),
+                Self.accessoryWindow(pid: 2, layer: 101),
+                Self.accessoryWindow(pid: 3, isOnScreen: false),
+                Self.accessoryWindow(pid: 4, width: 20),
+                Self.accessoryWindow(pid: 5),
+            ])
+        #expect(admission.admittedPIDs == [1])
+    }
+
+    @Test("accessory admission survives minimizing and ends with the last window")
+    func accessoryAdmissionLifetime() {
+        var admission = AccessoryApplicationAdmission()
+        admission.update(accessoryPIDs: [1], cgWindows: [Self.accessoryWindow(pid: 1)])
+        admission.update(
+            accessoryPIDs: [1], cgWindows: [Self.accessoryWindow(pid: 1, isOnScreen: false)])
+        #expect(admission.admittedPIDs == [1])
+
+        admission.update(accessoryPIDs: [1], cgWindows: [])
+        #expect(admission.admittedPIDs.isEmpty)
+    }
+
+    @Test("a created accessory window is read before WindowServer reports it on-screen")
+    func accessoryAdmissionFollowsWindowCreation() {
+        var admission = AccessoryApplicationAdmission()
+        admission.recordWindowCreation(for: 1)
+        admission.recordWindowCreation(for: 9)
+        admission.update(accessoryPIDs: [1], cgWindows: [])
+        #expect(admission.admittedPIDs == [1])
+
+        // The announcement counts once. Without a window the application is dropped again.
+        admission.update(accessoryPIDs: [1], cgWindows: [])
+        #expect(admission.admittedPIDs.isEmpty)
+    }
+
+    @Test("accessory observation stops with the store and when Accessibility is revoked")
+    @MainActor
+    func accessoryObservationTeardown() {
+        let provider = MockWindowSnapshotProvider()
+        let store = TaskbarStore(provider: provider)
+        store.setAccessibilityAvailable(true)
+        #expect(provider.stopObservingAccessoryCount == 0)
+        store.setAccessibilityAvailable(false)
+        #expect(provider.stopObservingAccessoryCount == 1)
+        store.stop()
+        #expect(provider.stopObservingAccessoryCount == 2)
+    }
+
+    @Test("a busy application keeps its unregistered AX notifications pending")
+    func busyApplicationObserverRegistration() {
+        var registration = AXNotificationRegistration(["created", "destroyed", "focused"])
+        var attempts: [String] = []
+
+        registration.register {
+            attempts.append($0)
+            return $0 == "created" ? .success : .cannotComplete
+        }
+        #expect(attempts == ["created", "destroyed"])
+        #expect(registration.pending == ["destroyed", "focused"])
+
+        registration.register { _ in .success }
+        #expect(registration.pending.isEmpty)
+    }
+
+    @Test("permanently unsupported AX notifications are not retried")
+    func unsupportedObserverRegistration() {
+        var registration = AXNotificationRegistration(["created", "destroyed"])
+        registration.register { _ in .notificationUnsupported }
+        #expect(registration.pending.isEmpty)
+    }
+
+    @Test("snapshot retries back off, stop, and restart after recovery")
+    func snapshotRetryScheduleIsBounded() {
+        var schedule = SnapshotRetrySchedule()
+        var delays: [Duration] = []
+        while let delay = schedule.nextDelay(for: [1]), delays.count < 20 {
+            delays.append(delay)
+            schedule.recordRetry(for: [1])
+        }
+        #expect(delays == SnapshotRetrySchedule.delays)
+        #expect(schedule.nextDelay(for: [1, 2]) == SnapshotRetrySchedule.delays[0])
+        #expect(schedule.nextDelay(for: []) == nil)
+        #expect(schedule.nextDelay(for: [1]) == SnapshotRetrySchedule.delays[0])
+    }
+
+    @Test("an incomplete snapshot is read again without another window event")
+    @MainActor
+    func incompleteSnapshotIsRetried() async throws {
+        var snapshot = RawWindowSnapshot(
+            candidates: [], cgWindows: [], displays: [], frontmostPID: nil)
+        snapshot.evidence.retryApplicationPIDs = [42]
+        let provider = MockWindowSnapshotProvider(snapshot: snapshot)
+        let store = TaskbarStore(provider: provider)
+        store.setAccessibilityAvailable(true)
+        defer { store.stop() }
+
+        func waitForSnapshotCount(_ count: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while provider.snapshotCount < count, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        try await waitForSnapshotCount(1)
+        #expect(provider.snapshotCount == 1)
+        provider.snapshotValue.evidence.retryApplicationPIDs = []
+
+        // No event follows; only the retry can produce the second read.
+        try await waitForSnapshotCount(2)
+        #expect(provider.snapshotCount == 2)
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(provider.snapshotCount == 2)
+    }
+
     @Test("cached AX identities survive snapshots that reuse an application")
     func retainedAXApplicationIdentity() {
         var registry = WindowElementIdentityRegistry<Int>(elementsEqual: ==)
@@ -3420,6 +3547,7 @@ private final class MockWindowSnapshotProvider: WindowSnapshotProvider {
     var invalidatedPIDs: [pid_t] = []
     var invalidateAllCount = 0
     var invalidateWindowServerCount = 0
+    var stopObservingAccessoryCount = 0
     var onChange: (@MainActor @Sendable (WindowSnapshotChange, pid_t) -> Void)?
     var onInvalidateApplication: ((pid_t) -> Void)?
     var lastSnapshotTime: ContinuousClock.Instant?
@@ -3428,6 +3556,10 @@ private final class MockWindowSnapshotProvider: WindowSnapshotProvider {
         if let snapshot {
             snapshotValue = snapshot
         }
+    }
+
+    func stopObservingAccessoryApplications() {
+        stopObservingAccessoryCount += 1
     }
 
     func snapshot() -> RawWindowSnapshot {

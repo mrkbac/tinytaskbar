@@ -238,7 +238,7 @@ struct TaskbarStateContinuity {
 
     private func hasAuthoritativeIneligibility(_ candidate: WindowCandidate) -> Bool {
         guard candidate.applicationIsRunning,
-            candidate.applicationIsRegular,
+            candidate.applicationIsDiscoverable,
             candidate.role == "AXWindow",
             candidate.subrole == "AXStandardWindow" || candidate.subrole == "AXDialog",
             !candidate.isHidden || candidate.applicationIsHidden
@@ -333,6 +333,10 @@ final class TaskbarStore {
     private var pendingRefreshIsDeferred = false
     private var pendingWindowMutationConfirmation: Task<Void, Never>?
     private var pendingWorkAreaVerification: Task<Void, Never>?
+    private var pendingSnapshotRetry: Task<Void, Never>?
+    private var snapshotRetryDeadline: ContinuousClock.Instant?
+    private var snapshotRetrySchedule = SnapshotRetrySchedule()
+    private var retryApplicationPIDs: Set<Int32> = []
     private var continuity = TaskbarStateContinuity()
     private var pendingRefreshCause: TaskbarRefreshCause = .ordinary
     private var activeSpaceNotificationToken: NSObjectProtocol?
@@ -379,6 +383,8 @@ final class TaskbarStore {
             pendingRefreshIsDeferred = false
             pendingWindowMutationConfirmation?.cancel()
             pendingWindowMutationConfirmation = nil
+            cancelSnapshotRetry()
+            provider.stopObservingAccessoryApplications()
             pendingRefreshCause = .ordinary
             removeActiveSpaceObserver()
             if state != .empty {
@@ -448,6 +454,7 @@ final class TaskbarStore {
 
         let start = DispatchTime.now().uptimeNanoseconds
         let snapshot = provider.snapshot()
+        scheduleSnapshotRetry(for: snapshot.evidence.retryApplicationPIDs)
         latestFramesByItemID = Dictionary(
             uniqueKeysWithValues: snapshot.candidates.compactMap { candidate in
                 guard candidate.isNativeTabGroupRepresentative,
@@ -498,6 +505,41 @@ final class TaskbarStore {
         if workAreaApplicationCount == workAreaApplicationCountBeforePublish {
             applyTaskbarWorkAreas()
         }
+    }
+
+    /// A failed AX read or observer registration produces no later event by itself. Follow
+    /// up a bounded number of times instead of waiting until the user focuses the window.
+    private func scheduleSnapshotRetry(for pids: Set<Int32>) {
+        retryApplicationPIDs = pids
+        guard let delay = snapshotRetrySchedule.nextDelay(for: pids) else {
+            pendingSnapshotRetry?.cancel()
+            pendingSnapshotRetry = nil
+            snapshotRetryDeadline = nil
+            return
+        }
+        // Keep the earliest deadline: ordinary refreshes must not postpone a retry, and
+        // a newly launched application must not wait behind another one's long backoff.
+        let deadline = ContinuousClock.now + delay
+        if let snapshotRetryDeadline, snapshotRetryDeadline <= deadline { return }
+        pendingSnapshotRetry?.cancel()
+        snapshotRetryDeadline = deadline
+        pendingSnapshotRetry = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, self.accessibilityAvailable else { return }
+            self.pendingSnapshotRetry = nil
+            self.snapshotRetryDeadline = nil
+            self.snapshotRetrySchedule.recordRetry(for: self.retryApplicationPIDs)
+            self.provider.invalidateWindowServer()
+            self.refreshNow()
+        }
+    }
+
+    private func cancelSnapshotRetry() {
+        pendingSnapshotRetry?.cancel()
+        pendingSnapshotRetry = nil
+        snapshotRetryDeadline = nil
+        snapshotRetrySchedule = SnapshotRetrySchedule()
+        retryApplicationPIDs = []
     }
 
     func setTaskbarWorkAreaHeights(_ heightsByDisplay: [String: CGFloat]) {
@@ -637,6 +679,8 @@ final class TaskbarStore {
         pendingWindowMutationConfirmation = nil
         pendingWorkAreaVerification?.cancel()
         pendingWorkAreaVerification = nil
+        cancelSnapshotRetry()
+        provider.stopObservingAccessoryApplications()
         pendingRefreshCause = .ordinary
         removeActiveSpaceObserver()
         lifecycleState = LifecycleReducer.reduce(state: lifecycleState, event: .stopped)
@@ -1199,7 +1243,16 @@ final class SystemEventObserver {
         let refreshChange: WindowSnapshotChange
     }
 
+    /// Retains the observed application: AppKit releases terminated instances, and an
+    /// object must not be deallocated while a key-value observation is registered.
+    private struct ActivationPolicyObservation {
+        let application: NSRunningApplication
+        let token: NSKeyValueObservation
+    }
+
     private var tokens: [NSObjectProtocol] = []
+    private var runningApplicationsObservation: NSKeyValueObservation?
+    private var activationPolicyObservations: [pid_t: ActivationPolicyObservation] = [:]
     private let handler: @MainActor (Change) -> Void
 
     init(handler: @escaping @MainActor (Change) -> Void) {
@@ -1207,6 +1260,8 @@ final class SystemEventObserver {
     }
 
     func start() {
+        observeActivationPolicies()
+
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         let workspaceNotifications: [Notification.Name] = [
             NSWorkspace.didLaunchApplicationNotification,
@@ -1254,7 +1309,60 @@ final class SystemEventObserver {
         )
     }
 
+    /// Applications can start as accessory or background processes and become regular
+    /// later. Workspace launch notifications do not cover that transition.
+    private func observeActivationPolicies() {
+        runningApplicationsObservation = NSWorkspace.shared.observe(
+            \.runningApplications, options: [.initial]
+        ) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.updateActivationPolicyObservations()
+            }
+        }
+    }
+
+    private func updateActivationPolicyObservations() {
+        guard runningApplicationsObservation != nil else { return }
+        let reportsLaunches = !activationPolicyObservations.isEmpty
+        let applications = NSWorkspace.shared.runningApplications
+        let runningPIDs = Set(applications.map(\.processIdentifier))
+        for pid in activationPolicyObservations.keys where !runningPIDs.contains(pid) {
+            activationPolicyObservations.removeValue(forKey: pid)?.token.invalidate()
+        }
+        for application in applications {
+            let pid = application.processIdentifier
+            guard activationPolicyObservations[pid] == nil else { continue }
+            let token = application.observe(\.activationPolicy) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.handler(
+                        Change(
+                            applicationPID: pid,
+                            invalidatesWindowServer: true,
+                            refreshChange: .ordinary
+                        ))
+                }
+            }
+            activationPolicyObservations[pid] = ActivationPolicyObservation(
+                application: application, token: token)
+            // Workspace launch notifications omit accessory applications.
+            if reportsLaunches, application.activationPolicy == .accessory {
+                handler(
+                    Change(
+                        applicationPID: pid,
+                        invalidatesWindowServer: true,
+                        refreshChange: .ordinary
+                    ))
+            }
+        }
+    }
+
     func stop() {
+        runningApplicationsObservation?.invalidate()
+        runningApplicationsObservation = nil
+        for observation in activationPolicyObservations.values {
+            observation.token.invalidate()
+        }
+        activationPolicyObservations.removeAll()
         for token in tokens {
             NotificationCenter.default.removeObserver(token)
             NSWorkspace.shared.notificationCenter.removeObserver(token)

@@ -133,7 +133,7 @@ struct WindowModelTests {
             WindowCandidate(
                 pid: 6,
                 applicationName: "App",
-                applicationIsRegular: false,
+                applicationIsDiscoverable: false,
                 frame: CGRect(x: 0, y: 0, width: 300, height: 200)
             ),
             WindowCandidate(
